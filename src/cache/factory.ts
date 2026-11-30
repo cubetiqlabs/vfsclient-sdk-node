@@ -8,20 +8,27 @@ export * from './memory';
 export * from './browser';
 export * from './filesystem';
 
+export interface DefaultCacheOptions {
+  cacheDir?: string;
+  cacheName?: string;
+  defaultTTL?: number;
+  maxEntryBytes?: number;
+}
+
 /**
  * Creates the most suitable cache adapter for the current runtime environment.
- * - In Browser: Uses BrowserCacheAdapter (CacheStorage / IndexedDB / Memory fallback)
- * - In Node.js / Bun: Uses FileSystemCacheAdapter (or MemoryCacheAdapter if directory unwritable)
- * - Otherwise: Uses MemoryCacheAdapter
+ * - Browser/Worker: CacheStorage, falling back to memory
+ * - Node.js / Bun: a filesystem cache with atomic writes, falling back to memory
+ * - Anything else: in-memory LRU
  */
-export function createDefaultCache(): VFSCacheAdapter {
-  if (typeof window !== 'undefined' && typeof window.caches !== 'undefined') {
-    return new BrowserCacheAdapter();
+export function createDefaultCache(options: DefaultCacheOptions = {}): VFSCacheAdapter {
+  if (typeof (globalThis as { caches?: CacheStorage }).caches?.open === 'function') {
+    return new BrowserCacheAdapter(options);
   }
 
   if (typeof process !== 'undefined' && (process.versions?.node || process.versions?.bun)) {
-    return new FileSystemCacheAdapter();
+    return new FileSystemCacheAdapter(options);
   }
 
-  return new MemoryCacheAdapter();
+  return new MemoryCacheAdapter({ defaultTTL: options.defaultTTL });
 }

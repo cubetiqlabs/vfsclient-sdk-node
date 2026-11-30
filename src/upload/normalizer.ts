@@ -150,18 +150,22 @@ export async function normalizeUploadInput(input: UploadInput): Promise<Normaliz
 
     if (!readFromFile) {
       if (file.startsWith('data:')) {
-        // Data URL
         const commaIdx = file.indexOf(',');
         if (commaIdx !== -1) {
-          const mimeMatch = file.slice(0, commaIdx).match(/data:(.*?);/);
-          if (mimeMatch && !contentType) {
-            contentType = mimeMatch[1];
-          }
-          const base64Data = file.slice(commaIdx + 1);
-          const binaryStr = atob(base64Data);
-          bytes = new Uint8Array(binaryStr.length);
-          for (let i = 0; i < binaryStr.length; i++) {
-            bytes[i] = binaryStr.charCodeAt(i);
+          const header = file.slice(5, commaIdx);
+          const isBase64 = /;base64$/i.test(header);
+          const mime = header.replace(/;base64$/i, '').split(';')[0];
+          if (mime && !contentType) contentType = mime;
+
+          const payload = file.slice(commaIdx + 1);
+          if (isBase64) {
+            const binaryStr = atob(payload);
+            bytes = new Uint8Array(binaryStr.length);
+            for (let i = 0; i < binaryStr.length; i++) {
+              bytes[i] = binaryStr.charCodeAt(i);
+            }
+          } else {
+            bytes = new TextEncoder().encode(decodeURIComponent(payload));
           }
         } else {
           bytes = new TextEncoder().encode(file);
@@ -175,13 +179,18 @@ export async function normalizeUploadInput(input: UploadInput): Promise<Normaliz
     throw new VFSError('Unsupported file input type for upload', { status: 400 });
   }
 
-  const hash = input.fileHash || (await calculateSHA256(bytes));
+  // A caller-supplied hash is verified, never trusted: it decides deduplication and
+  // content addressing on the server, so a wrong value must fail before any bytes move.
+  const computed = await calculateSHA256(bytes);
+  if (input.fileHash && input.fileHash.trim().toLowerCase() !== computed) {
+    throw new VFSError('fileHash does not match the supplied file content', { status: 400 });
+  }
 
   return {
     bytes,
     name,
     size: bytes.byteLength,
     contentType: contentType || 'application/octet-stream',
-    hash,
+    hash: computed,
   };
 }

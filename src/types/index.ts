@@ -51,6 +51,16 @@ export interface VFSClientOptions {
   cache?: boolean | VFSCacheAdapter;
 
   /**
+   * Tuning for the default cache adapter. Ignored when `cache` is an adapter.
+   */
+  cacheOptions?: {
+    cacheDir?: string;
+    cacheName?: string;
+    defaultTTL?: number;
+    maxEntryBytes?: number;
+  };
+
+  /**
    * Optional custom fetch implementation (defaults to globalThis.fetch).
    */
   fetch?: typeof fetch;
@@ -61,12 +71,28 @@ export interface VFSClientOptions {
   debug?: boolean | ((message: string, ...args: unknown[]) => void);
 
   /**
+   * Refuse plain-HTTP endpoints unless the host is a loopback address
+   * (`localhost`, `127.0.0.1`, `::1`). Enabled by default so credentials are
+   * never sent over a cleartext connection by accident.
+   */
+  requireHttps?: boolean;
+
+  /**
+   * Opt out of the HTTPS requirement for private networks that only expose
+   * plain HTTP. Prefer `requireHttps` (the default) whenever possible.
+   */
+  allowInsecure?: boolean;
+
+  /**
    * Retry configuration for transient HTTP errors (network failures, 502, 503, 504).
+   * Requests that can be replayed safely are retried by default; non-idempotent
+   * `POST` requests are only retried when `retryNonIdempotent` is enabled.
    */
   retry?: {
     maxRetries?: number;
     retryDelay?: number;
     retryOnStatus?: number[];
+    retryNonIdempotent?: boolean;
   };
 }
 
@@ -216,6 +242,13 @@ export interface GetFileOptions {
    * Optional imgproxy image transformation options.
    */
   imgproxy?: ImgProxyOptions;
+
+  /**
+   * Follow HTTP redirects manually. The client only ever sends credentials to
+   * the VFS origin: a redirect to a CDN or object store is fetched without them.
+   * Enabled automatically when `responseType` is `stream`.
+   */
+  followRedirects?: boolean;
 
   /**
    * Optional AbortSignal for cancelling download.

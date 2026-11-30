@@ -3,7 +3,7 @@ import semver from 'semver';
 import type { HttpClient } from '../http/client';
 import { signSoftwarePayload, toHex, verifySoftwarePayload } from './crypto';
 import { detectAssetPlatform } from './platform';
-import { uploadSingleFile } from '../upload/single';
+import { uploadFile } from '../upload/file';
 import { VFSError } from '../types/errors';
 import type {
   AvailableUpdate, CheckForUpdateInput, HeadPayload, PublishIntent, PublishReleaseWithFilesInput, ReleasePayload,
@@ -112,7 +112,7 @@ export class SoftwareClient {
       const arch = item.arch || detected.arch;
       const kind = item.kind || detected.kind;
 
-      const uploaded = await uploadSingleFile(this.http, {
+      const uploaded = await uploadFile(this.http, {
         file: item.file,
         name: filename,
         bucketId: input.bucketId,
@@ -211,9 +211,19 @@ export class SoftwareClient {
 
   /** Streams into a caller-provided writer; without one, returns the verified bytes. */
   async downloadAndVerify(asset: SoftwareAsset, writer?: WritableStream<Uint8Array>, signal?: AbortSignal): Promise<Uint8Array | void> {
-    if (!/^\/v\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+$/.test(asset.download_path) || !/^[0-9a-f]{64}$/.test(asset.sha256)) throw new Error('Invalid signed asset path or hash');
-    const response = await this.http.fetchRaw(asset.download_path, { skipAuth: true, signal });
+    if (!/^\/v\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+$/.test(asset.download_path)) throw new Error('Invalid signed asset path');
+    if (!/^[0-9a-f]{64}$/.test(asset.sha256)) throw new Error('Invalid signed asset hash');
+    if (!Number.isSafeInteger(asset.size) || asset.size < 0) throw new Error('Invalid signed asset size');
+
+    const response = await this.http.fetchRaw(asset.download_path, { skipAuth: true, signal, followRedirects: true });
     if (!response.body) throw new Error('Download has no response body');
+
+    const declared = response.headers.get('content-length');
+    if (declared !== null && Number(declared) !== asset.size) {
+      await response.body.cancel().catch(() => undefined);
+      throw new Error('Download size does not match the signed size');
+    }
+
     const reader = response.body.getReader();
     const sink = writer?.getWriter();
     const hash = sha256.create();
@@ -226,14 +236,18 @@ export class SoftwareClient {
         hash.update(value);
         length += value.length;
         if (length > asset.size) throw new Error('Download exceeds signed size');
-        if (sink) await sink.write(value); else chunks.push(value);
+        if (sink) await sink.write(value);
+        else chunks.push(value);
       }
       if (length !== asset.size || toHex(hash.digest()) !== asset.sha256) throw new Error('Download does not match signed size and SHA-256');
       await sink?.close();
       if (sink) return;
       const bytes = new Uint8Array(length);
       let offset = 0;
-      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.length;
+      }
       return bytes;
     } catch (error) {
       await sink?.abort(error).catch(() => {});
@@ -246,6 +260,8 @@ export class SoftwareClient {
   async downloadToFile(asset: SoftwareAsset, destination: string, signal?: AbortSignal): Promise<void> {
     if (typeof process === 'undefined' || !process.versions?.node) throw new Error('downloadToFile requires Node.js');
     const fsp = await import('node:fs/promises');
+    const path = await import('node:path');
+    await fsp.mkdir(path.dirname(destination), { recursive: true });
     const temporary = `${destination}.vfs-${crypto.randomUUID()}.tmp`;
     let handle: Awaited<ReturnType<typeof fsp.open>> | undefined;
     try {

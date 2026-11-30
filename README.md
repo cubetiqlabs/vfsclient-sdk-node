@@ -205,6 +205,19 @@ const stream = await vfs.getFile('default', 'video.mp4', { responseType: 'stream
 const hashedBlob = await vfs.getFileByHash('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
 ```
 
+`responseType: 'stream'` returns the response body directly and never buffers or caches it. Responses
+requested with `imgproxy` or `download` are not cached either, so a thumbnail is never served as the original.
+Redirects (for example to an object store) are followed manually and credentials are only sent to the VFS origin.
+
+### Security & Reliability Defaults
+
+- Plain `http://` endpoints are refused unless the host is loopback; pass `allowInsecure: true` for a trusted private network.
+- A caller-supplied `fileHash` is verified against the content before any bytes are sent.
+- Non-idempotent `POST` requests are not retried unless `retry.retryNonIdempotent` is set.
+- Uploads hash and preflight once, then follow the server's `upload_protocol`: `edge-chunks-v1` uses a resumable chunk session.
+- A chunk session the server marks as `error` fails the upload instead of reporting success.
+- The filesystem cache hashes keys into file names, so a key can never escape the cache directory.
+
 ### Get File Metadata (JSON Manifest)
 
 ```typescript

@@ -16,8 +16,7 @@ import { VFSError } from './types/errors';
 import { HttpClient } from './http/client';
 import type { VFSCacheAdapter } from './cache/adapter';
 import { createDefaultCache } from './cache/factory';
-import { uploadSingleFile } from './upload/single';
-import { uploadSessionFile } from './upload/session';
+import { uploadFile } from './upload/file';
 import { BackgroundUploadQueue, uploadMultipleFiles } from './upload/queue';
 import { SoftwareClient } from './software/client';
 
@@ -33,7 +32,7 @@ export class VFSClient {
     this.defaultBucket = options.defaultBucket || 'default';
 
     if (options.cache === true) {
-      this.cache = createDefaultCache();
+      this.cache = createDefaultCache(options.cacheOptions);
     } else if (options.cache && typeof options.cache === 'object') {
       this.cache = options.cache;
     }
@@ -41,14 +40,14 @@ export class VFSClient {
 
   /**
    * Upload a single file to VFS.
-   * Proactively checks preflight quota and deduplication: if identical file content exists,
-   * skips transfer and returns the existing file immediately.
+   *
+   * The file is hashed once, preflighted once, and then sent through whichever
+   * protocol the server advertises: a resumable `edge-chunks-v1` session on edge
+   * deployments, a streamed raw `PUT` for local paths, or multipart form-data.
+   * Identical content is returned immediately without transferring any bytes.
    */
   async upload(input: UploadInput): Promise<AttachmentResponse> {
-    if (input.resumable) {
-      return uploadSessionFile(this.http, input, this.defaultBucket);
-    }
-    return uploadSingleFile(this.http, input, this.defaultBucket);
+    return uploadFile(this.http, input, this.defaultBucket);
   }
 
   /**
@@ -68,48 +67,59 @@ export class VFSClient {
     });
   }
 
+  private static streamOf(bytes: Uint8Array): ReadableStream<Uint8Array> {
+    return new ReadableStream({
+      start(controller) {
+        controller.enqueue(bytes);
+        controller.close();
+      },
+    });
+  }
+
+  private static formatBytes(
+    bytes: Uint8Array,
+    contentType: string,
+    options: GetFileOptions
+  ): Blob | ArrayBuffer | string | unknown {
+    if (options.responseType === 'arrayBuffer') {
+      return (bytes.buffer as ArrayBuffer).slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    }
+    if (options.responseType === 'text') {
+      return new TextDecoder().decode(bytes);
+    }
+    if (options.responseType === 'json') {
+      return JSON.parse(new TextDecoder().decode(bytes));
+    }
+    if (options.responseType === 'stream') {
+      return VFSClient.streamOf(bytes);
+    }
+    return new Blob([bytes as unknown as BlobPart], { type: contentType });
+  }
+
   /**
    * Retrieves a file from VFS with multi-tier caching (Browser CacheStorage / Server Filesystem).
+   *
+   * `responseType: 'stream'` returns the response body without buffering it or
+   * writing it to the cache, which is what large downloads should use.
    */
   async getFile(
     bucketId: string,
     fileId: string,
     options: GetFileOptions = {}
   ): Promise<Blob | ArrayBuffer | ReadableStream<Uint8Array> | string | unknown> {
+    // Transformed or download-triggered responses are never cached: a thumbnail
+    // must not be served later as the original, and `download` changes headers.
+    const cacheable = !options.imgproxy && !options.download && options.responseType !== 'stream';
+    const shouldUseCache = options.useCache !== false && cacheable && Boolean(this.cache);
     const cacheKey = `vfs:${bucketId}:${fileId}`;
-    const shouldUseCache = options.useCache !== false && Boolean(this.cache);
 
-    // 1. Check cache first
     if (shouldUseCache && this.cache) {
       const cached = await this.cache.get(cacheKey);
-      if (cached) {
-        if (options.responseType === 'arrayBuffer') {
-          return cached.data.buffer.slice(cached.data.byteOffset, cached.data.byteOffset + cached.data.byteLength);
-        }
-        if (options.responseType === 'text') {
-          return new TextDecoder().decode(cached.data);
-        }
-        if (options.responseType === 'json') {
-          return JSON.parse(new TextDecoder().decode(cached.data));
-        }
-        if (options.responseType === 'stream') {
-          return new ReadableStream({
-            start(controller) {
-              controller.enqueue(cached.data);
-              controller.close();
-            },
-          });
-        }
-        // Default: Blob
-        return new Blob([cached.data as any], { type: cached.contentType });
-      }
+      if (cached) return VFSClient.formatBytes(cached.data, cached.contentType || 'application/octet-stream', options);
     }
 
-    // 2. Fetch from VFS Server
     const params: Record<string, string | number | boolean | undefined> = {};
-    if (options.download) {
-      params.download = true;
-    }
+    if (options.download) params.download = true;
     if (options.imgproxy) {
       if (options.imgproxy.width) params.w = options.imgproxy.width;
       if (options.imgproxy.height) params.h = options.imgproxy.height;
@@ -121,19 +131,23 @@ export class VFSClient {
     const response = await this.http.fetchRaw(`/v/${encodeURIComponent(bucketId)}/${encodeURIComponent(fileId)}`, {
       params,
       signal: options.signal,
+      followRedirects: options.followRedirects ?? true,
     });
 
     const contentType = response.headers.get('content-type') || 'application/octet-stream';
-    const contentDisposition = response.headers.get('content-disposition') || '';
-    let filename: string | undefined;
-    const match = contentDisposition.match(/filename="?([^";]+)"?/);
-    if (match) filename = match[1];
 
-    // Read bytes
+    if (options.responseType === 'stream') {
+      if (!response.body) throw new VFSError('The VFS server returned an empty response body', { status: 0 });
+      return response.body as ReadableStream<Uint8Array>;
+    }
+
+    const contentDisposition = response.headers.get('content-disposition') || '';
+    const match = contentDisposition.match(/filename="?([^";]+)"?/);
+    const filename = match?.[1];
+
     const arrayBuffer = await response.arrayBuffer();
     const bytes = new Uint8Array(arrayBuffer);
 
-    // 3. Save to cache
     if (shouldUseCache && this.cache) {
       await this.cache.set(cacheKey, {
         data: bytes,
@@ -144,26 +158,7 @@ export class VFSClient {
       });
     }
 
-    // 4. Return formatted response
-    if (options.responseType === 'arrayBuffer') {
-      return arrayBuffer;
-    }
-    if (options.responseType === 'text') {
-      return new TextDecoder().decode(bytes);
-    }
-    if (options.responseType === 'json') {
-      return JSON.parse(new TextDecoder().decode(bytes));
-    }
-    if (options.responseType === 'stream') {
-      return new ReadableStream({
-        start(controller) {
-          controller.enqueue(bytes);
-          controller.close();
-        },
-      });
-    }
-
-    return new Blob([bytes as any], { type: contentType });
+    return VFSClient.formatBytes(bytes, contentType, options);
   }
 
   /**
@@ -175,29 +170,25 @@ export class VFSClient {
     options: GetFileOptions = {}
   ): Promise<Blob | ArrayBuffer | ReadableStream<Uint8Array> | string | unknown> {
     const cacheKey = `vfs:hash:${hash}`;
-    const shouldUseCache = options.useCache !== false && Boolean(this.cache);
+    const shouldUseCache = options.useCache !== false && options.responseType !== 'stream' && Boolean(this.cache);
 
     if (shouldUseCache && this.cache) {
       const cached = await this.cache.get(cacheKey);
-      if (cached) {
-        if (options.responseType === 'arrayBuffer') {
-          return cached.data.buffer.slice(cached.data.byteOffset, cached.data.byteOffset + cached.data.byteLength);
-        }
-        if (options.responseType === 'text') {
-          return new TextDecoder().decode(cached.data);
-        }
-        if (options.responseType === 'json') {
-          return JSON.parse(new TextDecoder().decode(cached.data));
-        }
-        return new Blob([cached.data as any], { type: cached.contentType });
-      }
+      if (cached) return VFSClient.formatBytes(cached.data, cached.contentType || 'application/octet-stream', options);
     }
 
     const response = await this.http.fetchRaw(`/h/${encodeURIComponent(hash)}`, {
       signal: options.signal,
+      followRedirects: options.followRedirects ?? true,
     });
 
     const contentType = response.headers.get('content-type') || 'application/octet-stream';
+
+    if (options.responseType === 'stream') {
+      if (!response.body) throw new VFSError('The VFS server returned an empty response body', { status: 0 });
+      return response.body as ReadableStream<Uint8Array>;
+    }
+
     const arrayBuffer = await response.arrayBuffer();
     const bytes = new Uint8Array(arrayBuffer);
 
@@ -216,17 +207,7 @@ export class VFSClient {
       );
     }
 
-    if (options.responseType === 'arrayBuffer') {
-      return arrayBuffer;
-    }
-    if (options.responseType === 'text') {
-      return new TextDecoder().decode(bytes);
-    }
-    if (options.responseType === 'json') {
-      return JSON.parse(new TextDecoder().decode(bytes));
-    }
-
-    return new Blob([bytes as any], { type: contentType });
+    return VFSClient.formatBytes(bytes, contentType, options);
   }
 
   /**

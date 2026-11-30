@@ -13,6 +13,8 @@ export interface AttachmentResponse {
   type: string;
   metadata?: Record<string, unknown>;
   user_details?: Record<string, unknown>;
+  /** Provider-specific location returned by the server (may be a local path). */
+  path?: string;
   store?: 'local' | 's3' | 'r2' | 'vfs' | 'edge' | string;
   is_stat_synced?: boolean;
   created_at: string;
