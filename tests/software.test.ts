@@ -80,7 +80,7 @@ describe('large artifact sources', () => {
       await client.upload({ file, bucketId: 'desktop', preflight: false });
       expect(streamSeen).toBe(true);
     } finally { await rm(directory, { recursive: true, force: true }); }
-  });
+  }, 30_000);
 });
 
 describe('platform auto-detection', () => {

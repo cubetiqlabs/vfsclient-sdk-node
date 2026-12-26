@@ -46,15 +46,16 @@ export async function openUploadSource(input: UploadInput): Promise<SeekableUplo
     const fs = await import('node:fs');
     const fsp = await import('node:fs/promises');
     const path = await import('node:path');
+    const { createHash } = await import('node:crypto');
     try {
       const stats = await fsp.stat(input.file);
       if (stats.isFile()) {
-        const hash = sha256.create();
-        for await (const chunk of fs.createReadStream(input.file)) {
+        const hash = createHash('sha256');
+        for await (const chunk of fs.createReadStream(input.file, { highWaterMark: 1024 * 1024 })) {
           assertNotAborted(input.signal);
           hash.update(chunk as Uint8Array);
         }
-        const digest = assertHash(input, toHex(hash.digest()));
+        const digest = assertHash(input, hash.digest('hex'));
         const handle = await fsp.open(input.file, 'r');
         const name = input.name || path.basename(input.file);
         return {
